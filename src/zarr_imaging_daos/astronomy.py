@@ -7,6 +7,7 @@ import asyncio
 import json
 import dask.array as da
 import numpy as np
+import time
 import xarray as xr
 import zarr
 from astropy.io import fits
@@ -134,6 +135,7 @@ def ingest_fits_cube(
     chunks: tuple[int, ...] | None = None,
     var_name: str = "SKY",
     in_memory_limit_bytes: int = 2 * 1024**3,
+    return_dataset: bool = True,
 ) -> xr.Dataset:
     """Stream a FITS image cube into DAOSStore and return a lazy Xarray Dataset."""
     with fits.open(fits_path, memmap=True) as hdul:
@@ -157,9 +159,12 @@ def ingest_fits_cube(
             "wcs_header_string": hdu.header.tostring(sep="\n"),
         }
 
+        t1 = time.perf_counter()
         root = zarr.open_group(store=store, mode="a")
+        t2 = time.perf_counter()
 
         # Write main image cube with attributes in one metadata write
+
         img_arr = root.create_array(
             name=var_name,
             shape=shape,
@@ -167,11 +172,13 @@ def ingest_fits_cube(
             dtype=native_dtype,
             dimension_names=dim_names,
             attributes={"units": hdu.header.get("BUNIT", "Jy/beam")},
-            compressors=[BloscCodec(cname="zstd", clevel=3, shuffle="bitshuffle")],
+            #compressors=[BloscCodec(cname="zstd", clevel=3, shuffle="bitshuffle")],
+            compressors=None,
             overwrite=False,
         )
 
         # Write all 1D coordinates + consolidated root zarr.json in one set_many batch
+        t3 = time.perf_counter()
         sync(
             _write_fits_coords_and_root_async(
                 root.store,
@@ -181,16 +188,31 @@ def ingest_fits_cube(
                 root_attrs,
             )
         )
+        t4 = time.perf_counter()
+        print(f"    [FITS pre] open_group={(t2-t1)*1e3:.1f}ms | create_arr={(t3-t2)*1e3:.1f}ms | coords_root={(t4-t3)*1e3:.1f}ms")
 
         # Fast path: use Zarr's native async BatchedCodecPipeline when cube fits in memory
         est_bytes = int(np.prod(shape)) * native_dtype.itemsize
         if est_bytes <= in_memory_limit_bytes:
-            img_arr[:] = np.ascontiguousarray(hdu.data, dtype=native_dtype)
+            t_load0 = time.perf_counter()
+            arr_data = np.ascontiguousarray(hdu.data, dtype=native_dtype)
+            t_load = (time.perf_counter() - t_load0) * 1e3
+
+            t_wr0 = time.perf_counter()
+            img_arr[:] = arr_data
+            t_wr = (time.perf_counter() - t_wr0) * 1e3
         else:
             dask_data = da.from_array(hdu.data, chunks=chunk_shape).astype(native_dtype)
             da.to_zarr(dask_data, img_arr)
 
-    return xr.open_zarr(store=store, consolidated=True)
+    if not return_dataset:
+        print(f"    [FITS profile] load={t_load:.1f}ms | img_write={t_wr:.1f}ms | open_zarr=0.0ms | conc={zarr.config.get('async.concurrency')}")
+        return None
+    t_open0 = time.perf_counter()
+    ds = xr.open_zarr(store=store, consolidated=True)
+    t_open = (time.perf_counter() - t_open0) * 1e3
+    print(f"    [FITS profile] load={t_load:.1f}ms | img_write={t_wr:.1f}ms | open_zarr={t_open:.1f}ms | conc={zarr.config.get('async.concurrency')}")
+    return ds
 
 @xr.register_dataset_accessor("radio")
 class RadioAccessor:

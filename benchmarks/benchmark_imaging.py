@@ -50,7 +50,7 @@ def bench_radio_cube(
         del cube
 
         t0 = time.perf_counter()
-        ds = ingest_fits_cube(fits_path, store)
+        ds = ingest_fits_cube(fits_path, store, return_dataset=(mode != "write"))
         t_write = time.perf_counter() - t0
     else:
         ds = xr.open_zarr(store, consolidated=True)
@@ -61,14 +61,30 @@ def bench_radio_cube(
         t0 = time.perf_counter()
         _ = ds["SKY"].isel(stokes=0, frequency=n_freq // 2).values
         t_chan_ms = (time.perf_counter() - t0) * 1e3
+        assert np.any(_ != 0), "2D channel read returned all zeros"
 
         t0 = time.perf_counter()
         _ = ds["SKY"].isel(stokes=0, dec=256, ra=256).values
         t_spec_ms = (time.perf_counter() - t0) * 1e3
+        assert np.any(_ != 0), "1D spectrum read returned all zeros"
 
+        try:
+            from zarr_daos import libdaos_store as _lds
+            with _lds._READ_PROFILE_LOCK:
+                _lds._READ_PROFILE.update(batches=0, chunks=0, kv_ms=0.0, arr_ms=0.0, hint=None, eff_w=0)
+        except Exception:
+            _lds = None
         t0 = time.perf_counter()
         _ = ds["SKY"].values
         t_read = time.perf_counter() - t0
+        if _lds is not None and _lds._READ_PROFILE["batches"] > 0:
+            rp = _lds._READ_PROFILE
+            print(
+                f"    [FITS read] wall={t_read*1e3:.1f}ms | batches={rp['batches']} | chunks={rp['chunks']} | "
+                f"hint={rp['hint']} | eff_w={rp['eff_w']} | kv_sum={rp['kv_ms']:.1f}ms | arr_sum={rp['arr_ms']:.1f}ms"
+            )
+        assert np.any(_ != 0), "Full volume read returned all zeros"
+
         _ = ds.radio.wcs
         notes = f"2D chan: {t_chan_ms:.1f} ms | 1D spec: {t_spec_ms:.1f} ms"
 

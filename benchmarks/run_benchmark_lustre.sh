@@ -16,7 +16,7 @@ export PYTHONPATH="/home/nx01/nx01/adrianj/zarr-DAOS/src:${PYTHONPATH}"
 export LD_LIBRARY_PATH=/home/software/gnu/11.2/lib64:/home/software/anaconda/python3-2019/lib:$LD_LIBRARY_PATH
 
 cleanup() {
-    rm -fr /newlust/zarr_lustre_tmp
+    rm -fr /ewlust/zarr_lustre_tmp/cold_${SLURM_JOB_ID}
 }
 trap cleanup EXIT
 

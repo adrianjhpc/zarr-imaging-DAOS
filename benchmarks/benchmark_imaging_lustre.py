@@ -39,7 +39,7 @@ def bench_radio_cube(run_dir: Path, tmp_dir: Path, n_freq: int = 256, mode: str 
         del cube
 
         t0 = time.perf_counter()
-        ds = ingest_fits_cube(fits_path, store)
+        ds = ingest_fits_cube(fits_path, store, return_dataset=(mode != "write"))
         t_write = time.perf_counter() - t0
     else:
         ds = xr.open_zarr(store, consolidated=True)

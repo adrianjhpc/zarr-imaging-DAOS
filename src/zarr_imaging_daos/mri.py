@@ -133,7 +133,8 @@ def ingest_mri_volume(
     pyramid_levels: int = 3,
     spatial_chunk: int = 64,
     in_memory_limit_bytes: int = 1024**3,
-    compressors: Any = _DEFAULT_COMPRESSOR,
+    #compressors: Any = _DEFAULT_COMPRESSOR,
+    compressors: Any = None,
     consolidate: bool = True,
     return_datatree: bool = True,
 ) -> xr.DataTree | None:
@@ -291,21 +292,34 @@ def ingest_mri_volume(
         else:
             shape_iter = (shape_iter[0], *(s // 2 for s in shape_iter[1:]))
 
-    # 2. Write all level group + image zarr.json files in a single batch
-    _tm0 = time.perf_counter()
-    sync(_set_many_compat(store_obj, meta_kv_pairs))
-    _t_meta = time.perf_counter() - _tm0
-
-    # 3. Write image chunks directly via in-memory Array wrappers
-    coord_tasks: list[tuple[str, str, np.ndarray]] = []
-    for idx, (level, _, level_chunks, img_meta_obj) in enumerate(level_specs):
+    # 2. Write image chunks directly via in-memory Array wrappers
+    for idx, (level, level_shape, level_chunks, img_meta_obj) in enumerate(level_specs):
         scale_factor = 2**level
         img_store_path = StorePath(store_obj, f"{pfx}{level}/image")
         z_arr = Array(AsyncArray(metadata=img_meta_obj, store_path=img_store_path))
 
-        for dim, size, base_step in zip(dim_names, current_arr.shape, voxel_sizes):
+        for dim, size, base_step in zip(dim_names, level_shape, voxel_sizes):
             step = base_step * scale_factor if dim in ("z", "y", "x") else base_step
-            coord_tasks.append((str(level), dim, np.arange(size, dtype=np.float64) * step))
+            arr_le = np.ascontiguousarray(np.arange(size, dtype=np.float64) * step, dtype="<f8")
+            n = int(arr_le.shape[0])
+            rel_path = f"{level}/{dim}"
+            c_meta: dict[str, Any] = {
+                "shape": [n],
+                "data_type": "float64",
+                "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [n]}},
+                "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
+                "fill_value": 0.0,
+                "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+                "attributes": {},
+                "zarr_format": 3,
+                "node_type": "array",
+                "dimension_names": [dim],
+            }
+            consolidated_meta[rel_path] = c_meta
+            meta_kv_pairs.append(
+                (f"{pfx}{rel_path}/zarr.json", proto.buffer.from_bytes(json.dumps(c_meta, separators=(",", ":")).encode("utf-8")))
+            )
+            meta_kv_pairs.append((f"{pfx}{rel_path}/c/0", proto.buffer.from_bytes(arr_le.tobytes())))
 
         _ti = time.perf_counter()
         if isinstance(current_arr, np.ndarray):
@@ -324,14 +338,7 @@ def ingest_mri_volume(
                 current_arr = _downsample_spatial_2x_dask(da.from_zarr(z_arr))
             _t_down += time.perf_counter() - _td
 
-    # 4. Write all coordinate arrays in a single batch
-    _tc = time.perf_counter()
-    if coord_tasks:
-        coord_meta = sync(_write_all_coords_async(store_obj, coord_tasks, base_prefix=base_prefix))
-        consolidated_meta.update(coord_meta)
-    _t_coords = time.perf_counter() - _tc
-
-    # 5. Write consolidated root zarr.json in one shot
+    # 3. Append consolidated root zarr.json and flush all metadata + coords in one batch
     root_attrs: dict[str, Any] = {
         "nifti_affine": base_affine.tolist(),
         "voxel_units": "millimeter",
@@ -356,7 +363,6 @@ def ingest_mri_volume(
     if tr_seconds is not None:
         root_attrs["tr_seconds"] = tr_seconds
 
-    _t2 = time.perf_counter()
     root_meta: dict[str, Any] = {
         "zarr_format": 3,
         "node_type": "group",
@@ -368,13 +374,15 @@ def ingest_mri_volume(
             "must_understand": False,
             "metadata": consolidated_meta,
         }
-    sync(
-        store_obj.set(
-            f"{pfx}zarr.json",
-            proto.buffer.from_bytes(json.dumps(root_meta, separators=(",", ":")).encode("utf-8")),
-        )
+    meta_kv_pairs.append(
+        (f"{pfx}zarr.json", proto.buffer.from_bytes(json.dumps(root_meta, separators=(",", ":")).encode("utf-8")))
     )
-    _t_cons = time.perf_counter() - _t2
+
+    _tm0 = time.perf_counter()
+    sync(_set_many_compat(store_obj, meta_kv_pairs))
+    _t_meta = time.perf_counter() - _tm0
+    _t_coords = 0.0
+    _t_cons = 0.0
 
     _t3 = time.perf_counter()
     dt = xr.open_datatree(store, engine="zarr", consolidated=consolidate) if return_datatree else None
